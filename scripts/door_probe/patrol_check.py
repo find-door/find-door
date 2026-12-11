@@ -1,4 +1,4 @@
-"""별도 건물에서 실제 cmd_vel 순찰·문 관측·LiDAR 지도·선택 녹화를 검사한다.
+"""별도 건물에서 순찰 주행·문 관측·LiDAR 지도·선택 녹화를 검사한다.
 
 경로는 사전 정의한 개발 경로다. 문 정답은 종료 후 대응 평가에만 사용하며
 검출·상태 추론·주행 정지 성공 조건으로 주입하지 않는다.
@@ -164,23 +164,83 @@ def validate_historical_states(mapping, evaluation):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output',type=Path,required=True)
-    parser.add_argument('--world',type=Path,default=ROOT/'src/mapping_gazebo/worlds/door_patrol_v1.sdf')
-    parser.add_argument('--manifest',type=Path,default=ROOT/'src/mapping_gazebo/config/door_patrol_v1.json')
+    parser.add_argument('--scenario', choices=('straight', 'loop', 'stress'), default='straight')
+    parser.add_argument('--world', type=Path)
+    parser.add_argument('--manifest', type=Path)
     parser.add_argument('--detector-config',type=Path,default=ROOT/'experiments/door_probe/yolo11-live-01/detector.json')
     parser.add_argument('--recon-root',type=Path,default=Path('/home/blind/cv-middle/CV-VLM/recon-report'))
     parser.add_argument('--record',action='store_true')
     parser.add_argument('--revisit',action='store_true',help='문을 떠나 있는 동안 상태를 바꾸고 두 차례 재방문')
-    parser.add_argument('--timeout',type=float,default=300.)
+    parser.add_argument('--nav2', action='store_true', help='Nav2로 이동과 회전을 실행')
+    parser.add_argument('--explore', action='store_true', help='SLAM의 미탐색 경계를 순회한 뒤 출발점 복귀')
+    parser.add_argument('--passage-test', action='store_true', help='주행 중 문을 닫아 취소와 대체 목표를 검증')
+    parser.add_argument('--max-frontiers', type=int, default=24, help='자율 탐색 목표 시도 상한')
+    parser.add_argument('--timeout', type=float, help='전체 제한 시간(초). 기본값은 직선 300, 순환 900.')
     args=parser.parse_args()
-    if (os.environ.get('ROS_DOMAIN_ID'),os.environ.get('GZ_PARTITION'))!=('12','codex'):
-        parser.error('ROS_DOMAIN_ID=12 GZ_PARTITION=codex 필요')
+    if args.timeout is None:
+        args.timeout = 1400. if args.explore else 900. if args.scenario == 'loop' else 300.
+    dynamic = args.explore or args.passage_test
+    if args.explore and (not args.nav2 or args.revisit or args.record or args.max_frontiers < 1):
+        parser.error('--explore에는 --nav2와 양수 --max-frontiers가 필요하며 --revisit/--record는 별도 시험입니다')
+    if args.passage_test and (args.scenario != 'stress' or not args.nav2 or args.explore or args.revisit or args.record):
+        parser.error('--passage-test에는 --scenario stress --nav2가 필요합니다')
+    if args.scenario == 'loop':
+        import loop_patrol
+        from loop_patrol_world import WORLD_NAME as world_name
+        initial_plan = loop_patrol.stages()
+        revisit_plan = loop_patrol.revisit_stages()
+        target_id = loop_patrol.REVISIT_TARGET
+        if not args.nav2:
+            parser.error('--scenario loop에는 장애물 우회를 위한 --nav2가 필요합니다')
+    elif args.scenario == 'stress':
+        from stress_patrol_world import TARGET as target_id, WORLD_NAME as world_name
+        initial_plan = revisit_plan = []
+        if not dynamic:
+            parser.error('--scenario stress에는 --explore 또는 --passage-test가 필요합니다')
+    else:
+        world_name = 'door_patrol_v1'
+        initial_plan = stages()
+        revisit_plan = revisit_stages()
+        target_id = 'right_lower'
+    args.world = args.world or ROOT / 'src/mapping_gazebo/worlds' / f'{world_name}.sdf'
+    args.manifest = args.manifest or ROOT / 'src/mapping_gazebo/config' / f'{world_name}.json'
+    isolation = (os.environ.get('ROS_DOMAIN_ID'), os.environ.get('GZ_PARTITION'))
+    if isolation != ('12', 'codex') and not (args.scenario == 'stress' and isolation == ('13', 'codex-stress')):
+        parser.error('ROS 격리 환경이 필요합니다. 기본값은 12/codex, stress 병렬 검증은 13/codex-stress입니다')
+    if args.nav2:
+        from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
+        try:
+            get_package_share_directory('nav2_bringup')
+        except PackageNotFoundError:
+            parser.error('--nav2에는 ROS 2 Humble nav2_bringup 환경이 필요합니다')
     if args.output.exists():parser.error('새 출력 폴더가 필요합니다')
     args.output=args.output.resolve();args.output.mkdir(parents=True)
-    truth=json.loads(args.manifest.read_text());initial_stage_count=len(stages())
-    plan=stages()+(revisit_stages() if args.revisit else [])
-    target=next((item for item in truth['doors'] if item['id']=='right_lower'),None)
-    if args.revisit and target is None:parser.error('재방문은 right_lower 시험 문이 필요합니다')
+    truth=json.loads(args.manifest.read_text());initial_stage_count=len(initial_plan)
+    plan=[] if dynamic else initial_plan+(revisit_plan if args.revisit else [])
+    target=next((item for item in truth['doors'] if item['id']==target_id),None)
+    if (args.revisit or args.passage_test) and target is None:
+        parser.error(f'{target_id} 시험 문이 필요합니다')
     (args.output/'route-plan.json').write_text(json.dumps(plan,ensure_ascii=False,indent=2)+'\n')
+    source_files = [
+        'src/mapping_semantic/mapping_semantic/door_map.py',
+        'src/mapping_semantic/mapping_semantic/door_node.py',
+        'scripts/door_probe/revisit.py',
+        'scripts/door_probe/revisit_final.py',
+        'scripts/demo/door_patrol_record.py',
+    ]
+    if args.nav2:
+        source_files += ['scripts/door_probe/nav2_patrol.py', 'src/mapping_slam/launch/navigation.launch.py']
+    if args.scenario == 'loop':
+        source_files += ['scripts/door_probe/loop_patrol.py', 'scripts/door_probe/loop_patrol_world.py']
+    if args.scenario == 'stress':
+        source_files += ['scripts/door_probe/stress_patrol_world.py']
+    if dynamic:
+        source_files += ['scripts/door_probe/frontier_explorer.py', 'scripts/door_probe/door_route_guard.py',
+                         'scripts/door_probe/exploration_metrics.py',
+                         'src/mapping_semantic/mapping_semantic/door_passage.py',
+                         'src/mapping_semantic/mapping_semantic/doorway.py']
+    source_hashes = {name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in source_files}
+    harness_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     import rclpy
     from rclpy.node import Node
     from rclpy.parameter import Parameter
@@ -220,18 +280,29 @@ def main():
     node.create_subscription(Image,'/camera/color/image_raw',lambda m:data.update(rgb=m),qos_profile_sensor_data)
     node.create_subscription(String,'/semantic/door_map',on_doors,latched)
     node.create_subscription(String,'/doors/detector_status',lambda m:data.update(detector=json.loads(m.data)),10)
-    velocity_pub=node.create_publisher(Twist,'/cmd_vel',10)
+    nav2 = None
+    velocity_pub = None
+    if args.nav2:
+        from nav2_patrol import Nav2Patrol, NavigationFailure
+        nav2 = Nav2Patrol(node)
+        node.create_subscription(Twist, '/cmd_vel', lambda m: data.update(velocity=m), 10)
+        node.create_subscription(PathMsg, '/plan', lambda m: data.update(planned_path=m), 10)
+    else:
+        velocity_pub = node.create_publisher(Twist, '/cmd_vel', 10)
     status_pub=node.create_publisher(String,'/demo/patrol_status',10)
     path_pub=node.create_publisher(PathMsg,'/demo/patrol_path',10)
     path=PathMsg();path.header.frame_id='map'
     history=[];children=[];handles=[];report=dict(status='running',base_commit='0af09bf',map_id=map_id,
         world_path=str(args.world.resolve()),world_sha256=hashlib.sha256(args.world.read_bytes()).hexdigest(),
         manifest_sha256=hashlib.sha256(args.manifest.read_bytes()).hexdigest(),stages=[],recording_requested=args.record,
-        revisit_requested=args.revisit,
-        limitations=['사전 정의 경로, 자율 프런티어 탐색 아님','Gazebo pose odom, 실물·독립 장소 성능 아님',
+        revisit_requested=args.revisit, drive_mode='nav2' if args.nav2 else 'direct', scenario=args.scenario,
+        limitations=['Gazebo pose odom, 실물·독립 장소 성능 아님',
                      '현재 판단과 마지막 확인 이력 분리','문 변경은 순간 pose 제어이며 연속 경첩 회전 아님'])
+    if not dynamic:
+        report['limitations'].insert(0, '사전 정의 경로, 자율 프런티어 탐색 아님')
     started=time.monotonic();initial_alignment=None;traveled=0.;last_xy=None;minimum_clearance=None
     initial_objects=None;revisit_events=[];active_event=None
+    navigation_process = None
     def start(name,command,environment=None):
         handle=(args.output/(name+'.log')).open('w');handles.append(handle)
         child=subprocess.Popen(command,stdout=handle,stderr=subprocess.STDOUT,start_new_session=True,env=environment)
@@ -241,8 +312,14 @@ def main():
         end=time.monotonic()+seconds
         while time.monotonic()<end:rclpy.spin_once(node,timeout_sec=min(.02,max(0,end-time.monotonic())))
         if time.monotonic()-started>args.timeout:raise TimeoutError('전체 순찰 시간 초과')
+
+    def start_navigation(name):
+        child = start(name, ['ros2', 'launch', 'mapping_slam', 'navigation.launch.py'])
+        nav2.wait_until_active(pump, timeout_sec=60)
+        return child
     def publish_command(command):
-        msg=Twist();msg.linear.x,msg.linear.y,msg.angular.z=command;velocity_pub.publish(msg)
+        if velocity_pub is not None:
+            msg=Twist();msg.linear.x,msg.linear.y,msg.angular.z=command;velocity_pub.publish(msg)
     def pose():
         message=data['odom'];p=message.pose.pose.position
         q=message.pose.pose.orientation
@@ -270,6 +347,234 @@ def main():
             path.header.stamp=msg.header.stamp;path_pub.publish(path)
         except TransformException:report['path_tf_waits']=report.get('path_tf_waits',0)+1
         return now
+
+    def map_pose(odom):
+        ax, ay, yaw = correction_vector(buffer.lookup_transform('map', 'odom', Time()).transform)
+        x, y, heading = odom
+        return ax + math.cos(yaw)*x - math.sin(yaw)*y, ay + math.sin(yaw)*x + math.cos(yaw)*y, heading+yaw
+
+    def localization_fresh():
+        try:
+            header = buffer.lookup_transform('map', 'base_footprint', Time()).header
+        except TransformException:
+            return False
+        age = node.get_clock().now().nanoseconds - Time.from_msg(header.stamp).nanoseconds
+        return -1_000_000_000 <= age <= 1_500_000_000
+
+    def execute(stage, on_tick=None, timeout_sec=70):
+        from door_route_guard import blocked_door_ahead
+
+        nonlocal minimum_clearance
+        print(f'자율 탐색 {stage["name"]}', flush=True)
+        result = dict(stage, begin_odom=pose())
+        report['stages'].append(result)
+        data['planned_path'] = None
+        data['velocity'] = None
+        deadline = time.monotonic() + timeout_sec
+        check_tf_at = time.monotonic() + .4
+        try:
+            if stage['kind'] == 'move' and not localization_fresh():
+                result['localization_stale'] = True
+                raise NavigationFailure('최신 SLAM 좌표 변환을 받지 못했습니다')
+            nav2.begin(stage, pose(), (0., 0., 0.), result)
+            while True:
+                pump(.05)
+                sample(stage, len(report['stages']) - 1)
+                if time.monotonic()-data['odom_at']>2 or time.monotonic()-data['scan_at']>2:
+                    raise RuntimeError('자율 탐색 중 odom/scan 수신 정지')
+                if stage['kind'] == 'move' and time.monotonic() >= check_tf_at:
+                    if not localization_fresh():
+                        result['localization_stale'] = True
+                        raise NavigationFailure('SLAM 좌표 갱신이 지연되어 이동을 중지합니다')
+                    check_tf_at = time.monotonic() + .4
+                path_msg = data.get('planned_path')
+                if on_tick is not None:
+                    on_tick(result, path_msg)
+                if stage['kind'] == 'move' and path_msg is not None and path_msg.header.frame_id == 'map':
+                    points = [(point.pose.position.x, point.pose.position.y) for point in path_msg.poses]
+                    door_id = blocked_door_ahead(map_pose(pose())[:2], points, data['doors']['objects'])
+                    if door_id is not None:
+                        result['blocked_door'] = door_id
+                        raise NavigationFailure('경로 앞 문이 닫혔거나 개구부가 좁습니다')
+                velocity = data.get('velocity')
+                clearance = directional_clearance(data['scan'], (
+                    velocity.linear.x, velocity.linear.y, velocity.angular.z)) if velocity else None
+                if clearance is not None:
+                    minimum_clearance = clearance if minimum_clearance is None else min(minimum_clearance, clearance)
+                    if clearance < .38:
+                        result['scan_blocked'] = True
+                        raise NavigationFailure('전방 장애물로 목표 취소')
+                if nav2.finished(result):
+                    result['outcome'] = 'succeeded'
+                    break
+                if time.monotonic() > deadline:
+                    raise NavigationFailure('목표별 제한 시간 초과')
+        except NavigationFailure as exc:
+            nav2.cancel_and_wait(pump)
+            result.update(outcome='skipped', reason=str(exc))
+        result['end_odom'] = pose()
+        return result
+
+    def explore():
+        nonlocal navigation_process
+        import numpy as np
+        from frontier_explorer import Grid, select_frontier
+
+        start_odom = pose()
+        first_grid = Grid.from_message(data['grid'])
+        known_before = float(np.count_nonzero(first_grid.cells >= 0) * first_grid.resolution**2)
+        mission = report['exploration'] = dict(known_area_start_m2=known_before, attempts=[])
+        exclusions = []
+
+        def observe(label, directions):
+            heading = pose()[2]
+            for step in directions:
+                execute(dict(name=label+str(step), label='카메라 방향 탐색',
+                             kind='turn', yaw=heading+step*math.pi/2))
+                pump(1.7)
+
+        def refresh_localization(label):
+            if localization_fresh():
+                return True
+            observe(label, (1, 2))
+            return localization_fresh()
+
+        observe('start_observe_', (1, 2, 3, 4))
+        for index in range(args.max_frontiers):
+            if not refresh_localization(f'localization_refresh_{index}_'):
+                mission['stop_reason'] = 'localization_unavailable'
+                break
+            grid = Grid.from_message(data['grid'])
+            current = map_pose(pose())
+            goal = select_frontier(grid, current, exclusions)
+            if goal is None:
+                mission['stop_reason'] = 'no_selectable_frontier'
+                break
+            exclusions.append((goal['x'], goal['y']))
+            distance = math.dist(current[:2], (goal['x'], goal['y']))
+            frontier_timeout = max(28., min(95., 22. + 2*distance/.18))
+            result = execute(dict(goal, name=f'frontier_{index+1}', label='미탐색 경계로 이동', kind='move'),
+                             timeout_sec=frontier_timeout)
+            mission['attempts'].append(result)
+            if result['outcome'] == 'succeeded':
+                observe(f'frontier_{index+1}_observe_', (1, -1))
+        else:
+            mission['stop_reason'] = 'goal_limit'
+        return_distance = math.dist(start_odom[:2], pose()[:2])
+        return_timeout = max(100., min(240., 40. + return_distance/.10))
+
+        def return_home(name):
+            x, y, yaw = map_pose(start_odom)
+            return execute(dict(name=name, label='출발점 복귀', kind='move', x=x, y=y, yaw=yaw),
+                           timeout_sec=return_timeout)
+
+        result = dict(outcome='skipped', reason='최신 SLAM 좌표를 받지 못했습니다')
+        if refresh_localization('return_localization_refresh_'):
+            result = return_home('return_to_start')
+            if result.get('scan_blocked'):
+                x, y, _ = pose()
+                execute(dict(name='turn_for_return', label='복귀 방향으로 제자리 회전', kind='turn',
+                             yaw=math.atan2(start_odom[1]-y, start_odom[0]-x)))
+                if refresh_localization('return_retry_refresh_'):
+                    result = return_home('return_to_start_retry')
+            elif result.get('localization_stale') and refresh_localization('return_retry_refresh_'):
+                result = return_home('return_to_start_retry')
+            if result['outcome'] != 'succeeded' and localization_fresh():
+                # 분리된 Nav2 노드의 TF 버퍼가 갱신되지 않는 경우 SLAM과 문 지도는 계속 유지한다.
+                mission['navigation_restart'] = dict(reason=result.get('reason'), stopped_odom=pose())
+                stop_group(navigation_process)
+                pump(.7)
+                navigation_process = start_navigation('nav2-return-recovery')
+                if refresh_localization('restarted_localization_'):
+                    result = return_home('return_after_navigation_restart')
+        final_grid = Grid.from_message(data['grid'])
+        mission['known_area_end_m2'] = float(np.count_nonzero(final_grid.cells >= 0) * final_grid.resolution**2)
+        mission['return_error_m'] = math.dist(start_odom[:2], pose()[:2])
+        mission['returned'] = result['outcome'] == 'succeeded' and mission['return_error_m'] <= .30
+        mission['passed'] = mission['returned'] and any(
+            attempt['outcome'] == 'succeeded' for attempt in mission['attempts'])
+
+    def passage_trial():
+        base = pose()
+        door_x, door_y, _ = target['center_world_xyz']
+        target_map = map_pose((door_x, door_y, 0.))[:2]
+        trial = report['passage_trial'] = {}
+        deadline = time.monotonic() + 22
+        opened = None
+        while time.monotonic() < deadline:
+            pump(.1)
+            mapping = data['doors']
+            opened = next((item for item in mapping['objects']
+                           if math.dist(item['position'][:2], target_map) < .45
+                           and item.get('passage') == 'passable'), None)
+            if opened and len(mapping['objects']) == 2 and mapping['counters'].get('multi_door_frames'):
+                break
+        else:
+            raise RuntimeError('동시 검출 문 2개와 열린 문의 통과 가능 폭을 확인하지 못했습니다')
+        trial['before'] = deepcopy(mapping)
+        eval_before = evaluate_observations(observation_history, truth['doors'], initial_alignment)
+        save_rgb('simultaneous-doors.png')
+        # 열린 문 앞까지 가서 SLAM이 문을 통과하는 자유 공간을 실제로 관측하도록 한다.
+        x, y, yaw = map_pose((door_x-1.5, door_y, 0.))
+        staging = execute(dict(name='approach_viewpoint', label='문 앞 관측 지점',
+                               kind='move', x=x, y=y, yaw=yaw))
+        if staging['outcome'] != 'succeeded':
+            raise RuntimeError('열린 문 앞 관측 지점으로 이동하지 못했습니다')
+        pump(3.)
+        approach_start = pose()
+        x, y, yaw = map_pose((door_x+1.6, door_y, 0.))
+
+        def close_after_moving(_result, path_msg):
+            if 'closure' in trial or path_msg is None or pose()[0] < approach_start[0] + .32:
+                return
+            hx, hy, hz = target['hinge_world_xyz']
+            angle = target['wall_yaw_rad']
+            request = (f'name: {json.dumps(target["leaf_model"])}, position: {{x: {hx}, y: {hy}, z: {hz}}}, '
+                       f'orientation: {{z: {math.sin(angle/2)}, w: {math.cos(angle/2)}}}')
+            command = ['gz', 'service', '-s', f'/world/{truth["world_name"]}/set_pose',
+                       '--reqtype', 'gz.msgs.Pose', '--reptype', 'gz.msgs.Boolean',
+                       '--timeout', '1500', '--req', request]
+            stamp = node.get_clock().now().nanoseconds
+            robot = pose()
+            response = subprocess.run(command, capture_output=True, text=True, timeout=2.5)
+            if response.returncode or 'data: true' not in response.stdout:
+                raise RuntimeError('접근 중 Gazebo 문 닫기 실패')
+            trial['closure'] = dict(stamp_ns=stamp, robot_odom=robot, response=response.stdout)
+
+        attempted = execute(dict(name='approach_open_door', label='열린 문 너머로 이동',
+                                 kind='move', x=x, y=y, yaw=yaw), on_tick=close_after_moving)
+        approach_positions = [row['odom'][0] for row in history if row['stage'] == attempted['name']]
+        if ('closure' not in trial or attempted['outcome'] != 'skipped' or not approach_positions
+                or max(approach_positions) >= door_x - .25):
+            raise RuntimeError('닫힌 문 앞 정지 또는 통과 목표 취소 실패')
+        trial.update(door_id=opened['id'], width_m=opened['clear_width_m'],
+                     stopped_odom=pose(), skipped_goal=attempted)
+        save_rgb('closed-door-stop.png')
+        x, y, yaw = map_pose(base)
+        fallback = execute(dict(name='alternate_return', label='대체 목표로 출발점 복귀',
+                                kind='move', x=x, y=y, yaw=yaw))
+        trial['return_error_m'] = math.dist(base[:2], pose()[:2])
+        if fallback['outcome'] != 'succeeded' or trial['return_error_m'] > .30:
+            raise RuntimeError('통과 목표 취소 후 대체 목적지 복귀 실패')
+        px, py, _ = pose()
+        facing = execute(dict(name='closed_door_view', label='닫힌 문 쪽으로 카메라 회전',
+                              kind='turn', yaw=math.atan2(door_y-py, door_x-px)))
+        if facing['outcome'] != 'succeeded':
+            raise RuntimeError('닫힌 문을 다시 볼 방향으로 회전하지 못했습니다')
+        # Nav2의 복구 회전 뒤에는 카메라가 문을 볼 수 있는 출발 관측점에서 같은 ID를 확인한다.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            pump(.1)
+            closed = next((item for item in data['doors']['objects']
+                           if item['id'] == opened['id'] and item['last_confirmed_state'] == 'closed'
+                           and item['last_confirmed_stamp_ns'] > trial['closure']['stamp_ns']), None)
+            if closed is not None:
+                break
+        else:
+            raise RuntimeError('닫히기 전후 동일한 문 ID로 상태 전이를 확인하지 못했습니다')
+        trial.update(closed=closed, passed=True)
+        save_rgb('closed-door-reobserved.png')
+        report['initial_passage_evaluation'] = eval_before
     try:
         pump(.8)
         if node.count_publishers('/clock'):raise RuntimeError('기존 /clock 발행자 있음')
@@ -277,7 +582,8 @@ def main():
         start('simulation',['ros2','launch','mapping_slam','simulation.launch.py','gui:=false','world:='+str(args.world.resolve()),
             f'x:={spawn["x"]}',f'y:={spawn["y"]}',f'yaw:={spawn["yaw"]}'])
         start('doors',['ros2','launch','mapping_semantic','live_doors.launch.py','recon_root:='+str(args.recon_root.resolve()),
-            'reobserve_known_doors:=false','map_id:='+map_id,'detector_config:='+str(args.detector_config.resolve()),'output_path:='+str(args.output/'doors.json')])
+            f'reobserve_known_doors:={str(args.passage_test).lower()}','map_id:='+map_id,
+            'detector_config:='+str(args.detector_config.resolve()),'output_path:='+str(args.output/'doors.json')])
         deadline=time.monotonic()+80
         while time.monotonic()<deadline:
             pump(.1)
@@ -288,7 +594,13 @@ def main():
         else:raise TimeoutError('SLAM·센서·검출 초기화 시간 초과')
         if math.dist(pose()[:2],[spawn['x'],spawn['y']])>.08:raise RuntimeError('스폰과 초기 Gazebo pose odom 불일치')
         report['initial_odom']=pose();report['initial_door_map']=data['doors']
-        if data['doors']['objects']:raise RuntimeError('빈 문 지도에서 시작하지 못함')
+        if data['doors']['objects'] and not dynamic:raise RuntimeError('빈 문 지도에서 시작하지 못함')
+        if nav2:
+            navigation_process = start_navigation('nav2')
+        if args.explore:
+            explore()
+        if args.passage_test:
+            passage_trial()
         if args.record:
             env=os.environ.copy();env['DISPLAY']=':92'
             start('xephyr',['Xephyr',':92','-screen','1920x840','-ac','-noreset','-nolisten','tcp'])
@@ -345,6 +657,8 @@ def main():
                 pump(.2)
                 result.update(end_sim_ns=node.get_clock().now().nanoseconds,end_odom=pose(),end_objects=data['doors']['objects'])
                 continue
+            if nav2 and stage['kind'] in ('move', 'turn'):
+                nav2.begin(stage, pose(), initial_alignment, result)
             while True:
                 pump(.05)
                 if time.monotonic()-data['odom_at']>2 or time.monotonic()-data['scan_at']>2:raise RuntimeError('odom/scan 수신 정지')
@@ -352,15 +666,26 @@ def main():
                 if data['doors'].get('epoch')!=0:raise RuntimeError('주행 중 지도/시각 epoch 초기화')
                 if stage['kind']=='scan':
                     command=(0.,0.,0.);done=(now-begin)/1e9>=stage['duration_sim_sec']
-                else:command,done=command_for(stage,pose())
+                elif nav2:
+                    done = nav2.finished(result)
+                    velocity = data.get('velocity')
+                    command = ((velocity.linear.x, velocity.linear.y, velocity.angular.z)
+                               if velocity is not None else (0., 0., 0.))
+                else:
+                    command,done=command_for(stage,pose())
                 clearance=directional_clearance(data['scan'],command)
                 if clearance is not None:
                     minimum_clearance=clearance if minimum_clearance is None else min(minimum_clearance,clearance)
                     if clearance<.5:raise RuntimeError('주행 방향 LiDAR 장애물 거리 0.5m 미만')
                 publish_command((0.,0.,0.)if done else command)
                 if done:break
-                if time.monotonic()-stage_start>65:raise TimeoutError('개별 경로 단계 시간 초과')
+                stage_limit = 110 if args.scenario == 'loop' else 65
+                if time.monotonic()-stage_start>stage_limit:raise TimeoutError('개별 경로 단계 시간 초과')
             result.update(end_sim_ns=node.get_clock().now().nanoseconds,end_odom=pose(),end_objects=data['doors']['objects'])
+            if args.scenario == 'loop' and stage['name'] == loop_patrol.DETOUR_STAGE:
+                report['detour'] = loop_patrol.evaluate_detour(history, result)
+                if not report['detour']['passed']:
+                    raise RuntimeError('Nav2 중앙 장애물 우회 검증 실패')
             if stage['kind']=='scan':save_rgb(stage['name']+'-rgb.png')
             pump(.15)
             if args.revisit and index==initial_stage_count-1:
@@ -401,17 +726,42 @@ def main():
             report['revisit']=dict(passed=True,target_truth_id=target['id'],events=revisit_events,
                 identity_preserved=True,initial_objects=initial_objects)
             report['revisit']['complete_history_check']=validate_complete_history(initial_objects,revisit_events,observation_history)
+        elif args.passage_test:report['evaluation']=report['initial_passage_evaluation']
         else:report['evaluation']=evaluate_observations(observation_history,truth['doors'],initial_alignment)
         report['saved_snapshot_check']=validate_saved_snapshot(json.loads((args.output/'doors.json').read_text()),map_id,data['doors']['objects'])
-        report['historical_state_check']=validate_historical_states(data['doors'],report['evaluation'])
+        if not dynamic:
+            report['historical_state_check']=validate_historical_states(data['doors'],report['evaluation'])
         grid=data['grid']
         import numpy as np
         np.save(args.output/'occupancy.npy',np.asarray(grid.data,dtype=np.int8).reshape(grid.info.height,grid.info.width),allow_pickle=False)
         report['map_metadata']=dict(width=grid.info.width,height=grid.info.height,resolution=grid.info.resolution,
             origin=[grid.info.origin.position.x,grid.info.origin.position.y])
-        if not report['evaluation']['passed']:raise RuntimeError('문별 사후 평가 실패: 누락·중복·상태 근거 부족')
-        if traveled<8.8:raise RuntimeError('실제 주행 거리 부족')
+        if dynamic:
+            from exploration_metrics import door_metrics, surveyed_area
+            from frontier_explorer import Grid
+            report['metrics'] = dict(
+                doors=door_metrics(report['evaluation']),
+                map=surveyed_area(Grid.from_message(grid), initial_alignment, args.world,
+                                  truth['bounds']['building']),
+            )
+            if args.passage_test:
+                overall = door_metrics(evaluate_observations(observation_history, truth['doors'],
+                                                              initial_alignment))
+                report['metrics']['door_registration_after_trial'] = {
+                    key: overall[key] for key in ('matched_doors', 'reference_doors', 'false_positives',
+                                                  'detection_precision', 'detection_recall')
+                }
+        if not dynamic:
+            if not report['evaluation']['passed']:raise RuntimeError('문별 사후 평가 실패: 누락·중복·상태 근거 부족')
+            if traveled<8.8:raise RuntimeError('실제 주행 거리 부족')
         if report['clock_publishers']!=1 or report['map_publishers']!=['slam_toolbox']:raise RuntimeError('지도·clock 발행자 수 오류')
+        if nav2:
+            motion_stages = [stage for stage in report['stages'] if stage['kind'] in ('move', 'turn')]
+            if not dynamic and any('nav2_status' not in stage for stage in motion_stages):
+                raise RuntimeError('Nav2 액션 결과가 없는 이동·회전 단계가 있습니다')
+            report['nav2_targets_succeeded'] = sum(stage.get('nav2_status') == 4 for stage in motion_stages)
+        if args.explore and not report['exploration']['passed']:
+            raise RuntimeError('자율 탐색 이동 또는 출발점 복귀 검증 실패')
         report['status']='complete'
     except BaseException as exc:
         report.update(status='failed',error=f'{type(exc).__name__}: {exc}',last_odom=pose()if data['odom']else None,
@@ -423,6 +773,11 @@ def main():
     finally:
         previous_sigint=signal.signal(signal.SIGINT,signal.SIG_IGN)
         publish_command((0.,0.,0.))
+        if nav2:
+            try:
+                nav2.cancel()
+            except Exception as exc:
+                report.setdefault('cleanup_errors', []).append(f'Nav2 목표 해제: {exc}')
         (args.output/'recording-stop').touch()
         for name,child in children:
             if name=='recorder':
@@ -442,17 +797,13 @@ def main():
                 else:report.setdefault('cleanup_errors',[]).append('검출 worker 그룹 남음')
         if report.get('cleanup_errors') or (args.record and report.get('recorder_returncode')!=0):report['status']='failed'
         report['elapsed_wall_sec']=time.monotonic()-started
-        report['harness_sha256']=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-        report['source_sha256']={name:hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in [
-            'src/mapping_semantic/mapping_semantic/door_map.py',
-            'src/mapping_semantic/mapping_semantic/door_node.py',
-            'scripts/door_probe/revisit.py',
-            'scripts/door_probe/revisit_final.py',
-            'scripts/demo/door_patrol_record.py']}
+        report['harness_sha256'] = harness_sha
+        report['source_sha256'] = source_hashes
         (args.output/'check.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
         (args.output/'history.json').write_text(json.dumps(history,ensure_ascii=False,indent=2)+'\n')
         (args.output/'observation-history.json').write_text(json.dumps(observation_history,ensure_ascii=False,indent=2)+'\n')
-        node.destroy_node();rclpy.shutdown()
+        node.destroy_node()
+        rclpy.try_shutdown()
         signal.signal(signal.SIGINT,previous_sigint)
     if report['status']!='complete':raise RuntimeError('순찰/녹화 정리 검증 실패')
 

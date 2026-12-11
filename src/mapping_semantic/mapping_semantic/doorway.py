@@ -23,7 +23,7 @@ def _runs(mask):
     return list(zip(np.flatnonzero(boundaries == 1), np.flatnonzero(boundaries == -1)))
 
 
-def estimate_doorway(rgb_uint8, depth_m, K, detection_bbox_xyxy):
+def estimate_doorway(rgb_uint8, depth_m, K, detection_bbox_xyxy, *, neighbor_seeds=()):
     """RGB·정렬 depth·K·문 검출 seed에서 출입구를 추정하거나 근거 부족을 반환한다."""
     rgb, depth = rgb_uint8, depth_m
     if (not isinstance(rgb, np.ndarray) or rgb.dtype != np.uint8 or rgb.ndim != 3
@@ -80,6 +80,13 @@ def estimate_doorway(rgb_uint8, depth_m, K, detection_bbox_xyxy):
     support = front[top:bottom].mean(axis=0)
     jambs = [(int(a), int(b)) for a, b in _runs(support >= CONFIG['vertical_support_fraction'])
              if b-a >= CONFIG['minimum_jamb_pixels']]
+    if neighbor_seeds and len(jambs) > 2:
+        # 인접 문틀 쌍을 자신의 검출 범위와 대조한다. 이웃 박스의 오탐은 경계를 바꾸지 않는다.
+        center = (x0+x1)/2
+        pairs = [(a, b) for a, b in zip(jambs, jambs[1:])
+                 if a[1] <= center <= b[0]
+                 and min(x1, b[1])-max(x0, a[0]) >= .35*(max(x1, b[1])-min(x0, a[0]))]
+        jambs = list(pairs[0]) if len(pairs) == 1 else []
     evidence['jamb_bands'] = [list(band) for band in jambs]
     # 여러 출입구를 합치지 않고 양쪽 두 문틀만 확인되는 제한적 후보다.
     if len(jambs) != 2:

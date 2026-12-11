@@ -51,7 +51,10 @@ def test_fresh_rgbd_without_detection(monkeypatch,tmp_path,enabled,fail_quad):
 
         send(False,True)
         assert not node.cached_doors and node.last_source==0
-        for _ in range(3):send(True)
+        send(True)
+        assert not node.visible(node.get_clock().now().nanoseconds)
+        assert node.counters['registration_pending'] == 1
+        for _ in range(2):send(True)
         initial=node.visible(node.get_clock().now().nanoseconds)[0]
         assert initial['state']=='closed' and len(node.cached_doors)==int(enabled and not fail_quad)
         if enabled and fail_quad:assert node.counters['cache_geometry_unavailable']>0

@@ -290,3 +290,40 @@ def test_schema1_rejects_history_fields_instead_of_silently_accepting_them():
     document['door_map_schema_version'] = 1
     with pytest.raises(ValueError):
         m.load(document, 4)
+def test_single_frame_is_not_saved_or_given_a_door_id():
+    door_map = DoorMap('room', registration_observations=2)
+    assert door_map.observe([2, 0, 0], 'closed', 1) is None
+    assert door_map.observe([2, 0, 0], 'closed', 1) is None
+    assert door_map.snapshot(1) == []
+    assert door_map.dump(1)['objects'] == []
+    assert door_map.next_id == 1
+
+    assert door_map.observe([0, 0, 0], 'closed', 2) is None
+    registered = door_map.observe([.05, 0, 0], 'closed', 3)
+    assert registered['id'] == 'door_000001'
+    assert registered['position'] == [0., 0., 0.]
+    assert registered['observations'] == 2 and registered['state'] == 'unknown'
+    assert door_map.observe([.05, 0, 0], 'closed', 4)['state'] == 'closed'
+    assert len(door_map.snapshot(4)) == 1
+
+
+def test_registration_allows_unknown_state_but_expires_old_support():
+    door_map = DoorMap('room', state_ttl_sec=1., registration_observations=2)
+    assert door_map.observe([0, 0, 0], 'unknown', 1) is None
+    now = 1_000_000_002
+    assert door_map.observe([0, 0, 0], 'unknown', now) is None
+    registered = door_map.observe([0, 0, 0], 'unknown', now + 1)
+    assert registered['id'] == 'door_000001' and registered['state'] == 'unknown'
+    assert registered['last_confirmed_stamp_ns'] is None
+
+
+def test_pending_registration_is_dropped_on_load_and_reset():
+    door_map = DoorMap('room', registration_observations=2)
+    assert door_map.observe([0, 0, 0], 'open', 1) is None
+    saved = door_map.dump(1)
+    assert saved['config'] == DoorMap('room').config
+    door_map.load(saved, 2)
+    assert door_map.observe([0, 0, 0], 'open', 3) is None
+    door_map.reset()
+    assert door_map.observe([0, 0, 0], 'open', 1) is None
+    assert door_map.observe([0, 0, 0], 'open', 2)['id'] == 'door_000001'

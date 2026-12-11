@@ -33,10 +33,10 @@ DOORS = (
 )
 
 
-def manifest():
-    """world와 같은 상수에서 평가용 정답과 스폰 정보를 생성한다."""
+def door_specs(layout):
+    """문 배치에서 동일한 문틀·경첩의 평가용 좌표를 만든다."""
     doors = []
-    for identifier, x, y, yaw, angle in DOORS:
+    for identifier, x, y, yaw, angle in layout:
         doors.append(dict(
             id=identifier, center_world_xyz=[x, y, 0.], wall_yaw_rad=yaw,
             angle_deg=angle, state='closed' if angle == 0 else 'open',
@@ -44,6 +44,11 @@ def manifest():
             hinge_world_xyz=[x + math.sin(yaw)*DOOR_WIDTH/2,
                              y - math.cos(yaw)*DOOR_WIDTH/2, 0.],
             clear_width_m=DOOR_WIDTH, clear_height_m=DOOR_HEIGHT))
+    return doors
+
+
+def manifest():
+    """world와 같은 상수에서 평가용 정답과 스폰 정보를 생성한다."""
     return dict(
         schema_version=1, world_name=WORLD_NAME,
         purpose='복도 주행·좌우 문 관측을 위한 Gazebo 개발 장소 변형',
@@ -54,14 +59,14 @@ def manifest():
                     corridor=dict(x=[-2., 2.], y=[-6., 6.]),
                     wall_height_m=WALL_HEIGHT, wall_thickness_m=WALL_THICKNESS,
                     convention='bounds는 경계 벽 중심선 기준이며 외벽 반두께는 바깥으로 돌출'),
-        room_count=4, roof=False, doors=doors,
+        room_count=4, roof=False, doors=door_specs(DOORS),
         limitations=['사전 설계한 합성 개발 건물이며 독립·실물 성능 정답이 아님',
                      '문짝은 정적 각도로 고정되며 연속 경첩 물리 모델이 아님',
                      '로봇·카메라·LiDAR 모델은 포함하지 않음'])
 
 
-def _add_doors(world):
-    for spec in manifest()['doors']:
+def add_doors(world, doors):
+    for spec in doors:
         state = {0: 'closed', 45: 'half', 90: 'open'}[spec['angle_deg']]
         source = ET.fromstring(variant(state)).find('world')
         x, y, _ = spec['center_world_xyz']
@@ -147,7 +152,7 @@ def make_patrol_world():
         world.remove(item)
     _add_floors(world)
     _add_walls(world)
-    _add_doors(world)
+    add_doors(world, door_specs(DOORS))
     _add_furniture(world)
     ET.indent(root, space='  ')
     return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding='unicode') + '\n'

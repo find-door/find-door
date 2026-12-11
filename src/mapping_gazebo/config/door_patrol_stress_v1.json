@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "world_name": "door_patrol_stress_v1",
+  "spawn": {
+    "x": -0.55,
+    "y": 0.0,
+    "yaw": 0.0
+  },
+  "doors": [
+    {
+      "id": "south_storage",
+      "center_world_xyz": [
+        2.5,
+        -0.95,
+        0.0
+      ],
+      "wall_yaw_rad": 0.0,
+      "angle_deg": 0,
+      "state": "closed",
+      "frame_model": "door_south_storage_frame",
+      "leaf_model": "door_south_storage_leaf",
+      "hinge_world_xyz": [
+        2.5,
+        -1.5499999999999998,
+        0.0
+      ],
+      "clear_width_m": 1.2,
+      "clear_height_m": 2.2
+    },
+    {
+      "id": "north_passage",
+      "center_world_xyz": [
+        2.5,
+        0.95,
+        0.0
+      ],
+      "wall_yaw_rad": 0.0,
+      "angle_deg": 90,
+      "state": "open",
+      "frame_model": "door_north_passage_frame",
+      "leaf_model": "door_north_passage_leaf",
+      "hinge_world_xyz": [
+        2.5,
+        0.35,
+        0.0
+      ],
+      "clear_width_m": 1.2,
+      "clear_height_m": 2.2
+    }
+  ],
+  "bounds": {
+    "building": {
+      "x": [
+        -4.8,
+        6.5
+      ],
+      "y": [
+        -4.5,
+        4.5
+      ]
+    }
+  },
+  "conditions": {
+    "ambient": "0.30 0.32 0.36 1",
+    "door_finishes": [
+      "청회색 강판",
+      "갈색 목재"
+    ],
+    "partial_occluder": "low_crate"
+  },
+  "ground_truth_policy": "문 배치·변경은 Gazebo 시험 제어와 사후 평가에만 사용한다"
+}

@@ -3,7 +3,8 @@
 from copy import deepcopy
 from types import SimpleNamespace as N
 import pytest
-from mapping_semantic.door_node import detection_seed, observation_view, marker_appearance
+from mapping_semantic.door_node import (detection_seed, detection_seeds, disjoint_doorways,
+                                        observation_view, marker_appearance)
 from mapping_semantic.door_map import DoorMap
 
 
@@ -19,6 +20,33 @@ def test_clipped_original_pixels():
     header, array = sample()
     assert detection_seed(array, header, 100, 100, .1) == [0., 5., 15., 15.]
     assert detection_seed(array, header, 100, 100, .5) is None
+
+
+def test_multiple_doors_keep_separate_boxes_and_drop_duplicate_seed():
+    header, array = sample()
+    first = array.detections[0]
+    duplicate = deepcopy(first)
+    duplicate.results[0].hypothesis.score = .2
+    second = deepcopy(first)
+    second.bbox.center.position.x = 60.
+    second.results[0].hypothesis.score = .7
+    array.detections.extend([duplicate, second])
+    assert detection_seeds(array, header, 100, 100, .1) == [
+        [50., 5., 70., 15.], [0., 5., 15., 15.]]
+
+
+def test_adjacent_doorways_are_not_merged_across_shared_jambs():
+    middle = dict(bbox=[250., 0., 390., 260.], identifier=None)
+    left = dict(bbox=[30., 0., 275., 260.], identifier='door_1')
+    right = dict(bbox=[360., 0., 610., 260.], identifier='door_2')
+    assert disjoint_doorways([middle, left, right]) == [left, right]
+
+
+def test_current_view_prefers_known_track_over_spurious_adjacent_pair():
+    unrelated = dict(bbox=[40., 0., 180., 220.])
+    false_center = dict(bbox=[176., 0., 330., 220.])
+    known = dict(bbox=[290., 0., 470., 220.], known_track='door_1')
+    assert disjoint_doorways([unrelated, false_center, known]) == [unrelated, known]
 
 
 @pytest.mark.parametrize('mutation', ['array_frame', 'detection_stamp', 'nan_score', 'theta', 'negative_size'])

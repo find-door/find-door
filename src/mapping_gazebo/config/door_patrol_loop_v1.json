@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "world_name": "door_patrol_loop_v1",
+  "room_count": 4,
+  "roof": false,
+  "independent_test": false,
+  "spawn": {
+    "x": -2.5,
+    "y": -5.2,
+    "yaw": 1.5707963267948966
+  },
+  "bounds": {
+    "building": {
+      "x": [
+        -7.35,
+        7.35
+      ],
+      "y": [
+        -6.35,
+        6.35
+      ]
+    },
+    "central_block": {
+      "x": [
+        -0.9,
+        0.9
+      ],
+      "y": [
+        -2.65,
+        2.65
+      ]
+    }
+  },
+  "doors": [
+    {
+      "id": "west_office",
+      "center_world_xyz": [
+        -4.5,
+        -1.9,
+        0.0
+      ],
+      "wall_yaw_rad": 3.141592653589793,
+      "angle_deg": 45,
+      "state": "open",
+      "frame_model": "door_west_office_frame",
+      "leaf_model": "door_west_office_leaf",
+      "hinge_world_xyz": [
+        -4.5,
+        -1.2999999999999998,
+        0.0
+      ],
+      "clear_width_m": 1.2,
+      "clear_height_m": 2.2
+    },
+    {
+      "id": "west_store",
+      "center_world_xyz": [
+        -4.5,
+        1.9,
+        0.0
+      ],
+      "wall_yaw_rad": 3.141592653589793,
+      "angle_deg": 0,
+      "state": "closed",
+      "frame_model": "door_west_store_frame",
+      "leaf_model": "door_west_store_leaf",
+      "hinge_world_xyz": [
+        -4.5,
+        2.5,
+        0.0
+      ],
+      "clear_width_m": 1.2,
+      "clear_height_m": 2.2
+    },
+    {
+      "id": "east_workshop",
+      "center_world_xyz": [
+        4.5,
+        1.9,
+        0.0
+      ],
+      "wall_yaw_rad": 0.0,
+      "angle_deg": 90,
+      "state": "open",
+      "frame_model": "door_east_workshop_frame",
+      "leaf_model": "door_east_workshop_leaf",
+      "hinge_world_xyz": [
+        4.5,
+        1.2999999999999998,
+        0.0
+      ],
+      "clear_width_m": 1.2,
+      "clear_height_m": 2.2
+    },
+    {
+      "id": "east_lab",
+      "center_world_xyz": [
+        4.5,
+        -1.9,
+        0.0
+      ],
+      "wall_yaw_rad": 0.0,
+      "angle_deg": 0,
+      "state": "closed",
+      "frame_model": "door_east_lab_frame",
+      "leaf_model": "door_east_lab_leaf",
+      "hinge_world_xyz": [
+        4.5,
+        -2.5,
+        0.0
+      ],
+      "clear_width_m": 1.2,
+      "clear_height_m": 2.2
+    }
+  ],
+  "ground_truth_policy": "문 위치·상태는 시험 제어와 사후 평가 전용이며 인식 입력으로 사용하지 않음"
+}

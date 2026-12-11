@@ -4,18 +4,18 @@
 
 2D LiDAR로 공간의 지도를 만들고, RGB-D 카메라로 문을 찾아 상태를 판단합니다.
 문이 시야에서 사라져도 마지막으로 확인한 상태를 남기며, 다시 방문하면 새 관측으로 갱신합니다.
-현재는 **Gazebo에서 네 문을 순차적으로 관측하는 주행과 두 차례 재방문까지 검증**했습니다.
+Gazebo에서 **SLAM 지도 기반 자율 탐색·복귀, 한 화면의 여러 문 추적, 주행 중 문 닫힘 대응**을 검증했습니다.
 실물 로봇을 이용한 주행·깊이·지도 평가는 아직 수행하지 않았습니다.
 
-[보고서와 시연 GIF](https://www.notion.so/40df0ccb1ddb81a99149fc89ed8c96ab) ·
-[재방문 검증 결과](docs/door-revisit.md) ·
-[기능 검증 버전 v0.2.0-door-revisit.1](https://github.com/find-door/find-door/tree/v0.2.0-door-revisit.1)
+[자율 탐색과 문 닫힘 시험 결과](#자율-탐색과-문-닫힘-시험) ·
+[실행 방법](#자율-탐색문-닫힘-시험-재현) ·
+[이전 재방문 시연](docs/door-revisit.md)
 
-![건물 순찰과 두 차례 재방문으로 같은 문의 상태를 갱신하는 Gazebo·RViz 시연](docs/media/door-revisit.gif)
+![복잡한 맵 자율 탐색과 복귀, 주행 중 문 닫힘에 따른 정지·복귀·재확인](docs/media/find-door-demo.gif)
 
-*실제 실행을 녹화한 Gazebo·RViz 통합 영상입니다. 원본 232.9초를 약 8배속, 29.11초 GIF로 줄였습니다.
-왼쪽은 Gazebo, 오른쪽은 RViz 지도이며 하단에 로봇 RGB와 문 상태를 표시합니다.
-미리 정한 경로를 주행하고, 문은 시야 밖에서 `set_pose`로 순간 변경합니다. 연속 경첩 회전 시연은 아닙니다.*
+*두 Gazebo 실행의 주행 로그를 최종 SLAM 지도 위에 재생한 27초 GIF입니다.
+앞부분은 순환형 맵의 자율 탐색·복귀를, 뒷부분은 별도 맵에서 문이 닫힌 뒤 정지·복귀·재확인하는 과정을 보여 줍니다.
+오른쪽의 카메라 화면은 각 단계에서 저장한 실제 시뮬레이션 캡처입니다.*
 
 ## 어떤 문제를 해결하나요?
 
@@ -36,14 +36,14 @@ LiDAR만으로 문을 구분하는 방식은 아닙니다.
 | 실내 지도 생성 | 2D LiDAR와 `slam_toolbox`로 지도·로봇 위치 생성 |
 | 문·출입구 검출 | 기존 YOLOE와 학습한 YOLO11 후보를 설정으로 선택 |
 | 문 상태 판단 | RGB-D 깊이와 주변 벽 평면을 이용한 `open` / `closed` / `unknown` 판단, 시간 종합 |
-| 문 위치·ID 관리 | RGB-D와 관측 시각 TF로 지도에 투영하고 고정 위치·ID 유지 |
+| 문 위치·ID 관리 | RGB-D와 관측 시각 TF로 지도에 투영하고, 같은 화면에 나온 문도 별도 ID로 추적 |
 | 마지막 확인 보존 | 현재 관측 유효성과 마지막 확정 상태·시각을 분리해 표시·저장 |
-| 이동 순찰 | 네 방과 복도가 있는 별도 world에서 네 문을 차례로 관측 |
+| 순찰·자율 탐색 | 사전 정의한 순찰에 더해 SLAM 지도에서 탐색 경계를 고르고, Nav2로 이동한 뒤 출발점으로 복귀 |
+| 통과 판단·주행 대응 | 깊이 영상으로 유효 개구 폭을 추정하고, 통과 불가 문과 경로의 교차를 검사. 주행 중 문 닫힘 시험에서 접근을 중단하고 대체 목표로 복귀 |
 | 재방문 갱신 | 시야 밖에서 바뀐 문을 다시 보고 같은 ID의 닫힘→열림→닫힘 갱신 |
 | 결과 확인·저장 | RViz 마커, 문 지도 JSON 저장·복원, Gazebo·RViz 통합 녹화 |
 
-반열림 45°와 완전 열림 90°는 모두 `open`으로 묶습니다.
-`open`은 로봇이나 사람이 통과할 만큼 공간이 확보됐다는 뜻은 아닙니다.
+반열림 45°와 완전 열림 90°는 모두 `open`으로 묶습니다. 통과 가능 여부는 추정한 유효 개구 폭으로 따로 판단합니다.
 
 ### 문을 보고 있지 않을 때
 
@@ -60,21 +60,55 @@ RViz에서는 오래된 관측을 옅은색으로 표시하고, 재방문 후 �
 ## 처리 흐름
 
 ```mermaid
-flowchart LR
-    L["2D LiDAR + odom TF"] --> S["slam_toolbox<br/>2D 지도·로봇 위치"]
-    C["RGB 영상"] --> D["문·출입구 검출<br/>YOLOE / YOLO11"]
-    D --> P["RGB-D 투영<br/>벽 깊이 비교"]
-    R["정렬 Depth + CameraInfo"] --> P
+flowchart TD
+    L["2D LiDAR와 odom TF"] --> S["slam_toolbox<br/>점유 지도·로봇 위치"]
+    RGB["RGB 영상"] --> D["YOLOE 또는 YOLO11<br/>문·출입구 검출"]
+    D --> P["RGB-D 투영과 깊이 분석"]
+    R["정렬된 Depth와 CameraInfo"] --> P
     S -->|관측 시각 TF| P
-    P --> M["문 위치·ID<br/>상태 종합·확인 이력"]
-    S -->|지도| V["RViz2"]
+    P --> M["문 지도<br/>위치·ID·상태·유효 개구 폭"]
+    S --> F["관측 영역과 미탐색 영역의 경계 탐색"]
+    F -->|이동 목표| N["Nav2 경로 계획·주행"]
+    S -->|점유 지도| N
+    N -->|계획 경로| G["경로와 통과 불가 문의 교차 확인"]
+    M -->|문 위치·통과 여부| G
+    G -->|교차 시 목표 취소| N
+    S --> V["RViz2 지도 확인"]
     M --> V
-    M --> J["JSON 저장·복원"]
+    M --> J["문 지도 JSON 저장·복원"]
 ```
 
 RGB·depth·CameraInfo를 동기화하고, 검출에 사용한 영상의 시각으로 TF를 조회합니다.
 이번 Gazebo 시험의 odom은 시뮬레이터 pose 기반이며, 실물 휠 오도메트리나 IMU 융합 성능을 검증한 것은 아닙니다.
 센서·토픽·좌표계의 상세 계약은 [아키텍처](docs/architecture.md)와 [문 ROS 연결](docs/door-ros.md)에 정리했습니다.
+
+## 자율 탐색과 문 닫힘 시험
+
+자율 탐색은 이동 가능한 경계 지점을 고르고, 도착한 지점에서 카메라 방향을 바꿔 주변을 관측합니다.
+목표 수 상한에 닿거나 선택할 경계가 없어지면 Nav2에 출발점을 복귀 목표로 보냅니다.
+
+| Gazebo 자율 탐색 장면 | 도달한 목표 | 바닥 탐색률 | 기준 문 위치 대응 | 미대응 문 ID | 출발점 복귀 오차 |
+|---|---:|---:|---:|---:|---:|
+| 순환형 복도 `loop` | 6개 | 75.4% | 3 / 4 | 0개 | 12.6 cm |
+| 별도 검증 맵 `stress` | 6개 | 80.3% | 2 / 2 | 1개 | 8.7 cm |
+
+바닥 탐색률은 시뮬레이션 기준 바닥 면적 가운데 점유 지도에서 자유 공간으로 기록한 비율입니다.
+문 위치 대응은 기준 위치에서 0.45 m 이내에 등록된 문 ID를 기준으로 집계하며 상태 확인 성공과는 별개입니다.
+순환형 복도에서는 기준 문 한 곳을 놓쳤고, 위치를 등록한 문 한 곳은 상태를 확정하지 못했습니다.
+
+### 주행 중 문 닫힘에 대응한 순서
+
+```mermaid
+flowchart LR
+    A["두 문 동시 관측<br/>열린 문의 유효 폭 1.14 m"] --> B["Nav2 접근 중<br/>Gazebo에서 문 닫기"]
+    B --> C["통과 목표 중단<br/>문 앞 약 0.7 m에서 정지"]
+    C --> D["출발점으로 복귀"]
+    D --> E["같은 문 ID로<br/>닫힘 재확인"]
+```
+
+이 별도 시험에서 Nav2는 막힌 경로의 주행을 중단했습니다. 시험 도구는 출발점을 대체 목표로 보냈고,
+로봇은 복귀 오차 7.8 cm로 돌아온 뒤 같은 문 ID의 상태를 `closed`로 확인했습니다.
+문은 시험 도구가 Gazebo의 `set_pose`로 닫았으며, 복귀 오차는 시뮬레이션 odom 기준입니다.
 
 ## 실험에서 확인한 결과
 
@@ -86,7 +120,9 @@ RGB·depth·CameraInfo를 동기화하고, 검출에 사용한 영상의 시각�
 | 마지막 상태 보존 후 순찰 | 14/14단계, odom 기준 9.246m 이동. 네 문 ID와 마지막 확인 상태를 저장 | [순찰 재시험](docs/door-last-observation.md) |
 | 재방문 갱신 | 28/28단계, odom 기준 28.404m 이동. 같은 문에서 닫힘→열림→닫힘 갱신, 네 문 ID·고정 위치 유지 | [재방문 시험](docs/door-revisit.md) |
 
-순찰·재방문 수치는 각각 GUI 녹화 실행 기준입니다. 사전 정의한 경로의 동작 검증이며 자율 탐색 결과가 아닙니다.
+이 표의 순찰·재방문 수치는 사전 정의 경로를 사용한 GUI 녹화 실행 기준입니다.
+[이전 재방문 GIF](docs/media/door-revisit.gif) · [보고서](https://www.notion.so/40df0ccb1ddb81a99149fc89ed8c96ab) ·
+[재방문 검증 버전 v0.2.0-door-revisit.1](https://github.com/find-door/find-door/tree/v0.2.0-door-revisit.1)
 
 ### 검출 모델 비교
 
@@ -110,7 +146,7 @@ YOLO11은 실제 RGB의 AI 라벨을 이용해 학습 32장·개발 검증 7장�
 |---|---|
 | 운영체제·미들웨어 | Ubuntu 22.04, ROS 2 Humble |
 | 시뮬레이터 | Gazebo Harmonic (`gz-sim 8`), `ros-humble-ros-gzharmonic` |
-| 지도·표시 | `slam_toolbox`, RViz2 |
+| 지도·주행·표시 | `slam_toolbox`, Nav2 (`nav2_bringup`), RViz2 |
 | 영상 처리·검출 | Python, OpenCV, PyTorch·Ultralytics 기반 YOLOE / YOLO11 |
 | 시뮬레이션 로봇 | 외부 `wf_gazebo` 오버레이의 JetAuto 모델·LiDAR·RGB-D 센서 |
 
@@ -152,14 +188,38 @@ GUI와 통합 녹화는 별도 실행에 `--record`를 추가하며, Xephyr 등 
 같은 ROS 도메인에서 다른 시뮬레이션이나 ROS 테스트를 동시에 실행하지 않습니다.
 실행 결과는 출력 폴더의 검사 요약·문 지도·관측 이력으로 확인합니다.
 
+### 자율 탐색·문 닫힘 시험 재현
+
+같은 환경에서 Nav2 의존성을 준비하고, 아래 명령을 한 번에 하나씩 실행합니다.
+`stress` 맵을 자율 탐색하려면 첫 명령의 `--scenario loop`를 `--scenario stress`로 바꾸고 새 출력 경로를 지정합니다.
+
+```bash
+# 순환형 복도에서 탐색 목표를 최대 6곳까지 시도하고 출발점으로 복귀
+/usr/bin/python3 scripts/door_probe/patrol_check.py \
+  --scenario loop --nav2 --explore --max-frontiers 6 \
+  --recon-root /path/to/recon-report \
+  --detector-config /path/to/detector.json \
+  --output experiments/door_probe/frontier-loop-new
+
+# 별도 맵에서 문 닫힘, 통과 중단, 복귀, 같은 ID 재확인
+/usr/bin/python3 scripts/door_probe/patrol_check.py \
+  --scenario stress --nav2 --passage-test \
+  --recon-root /path/to/recon-report \
+  --detector-config /path/to/detector.json \
+  --output experiments/door_probe/passage-stress-new
+```
+
+출력 폴더의 `check.json`에서 목표별 결과, 복귀 오차, 문 평가를 확인할 수 있습니다.
+`history.json`에는 주행과 문 지도 이력이 남으며, 문 닫힘 시험은 단계별 카메라 이미지도 저장합니다.
+
 ## 저장소 안내
 
 | 경로 | 역할 |
 |---|---|
 | [src/mapping_gazebo](src/mapping_gazebo/) | 문 실험·건물 순찰 world와 시뮬레이션 연결 |
-| [src/mapping_slam](src/mapping_slam/) | LiDAR SLAM 설정과 통합 launch |
-| [src/mapping_semantic](src/mapping_semantic/) | 검출기 연결, RGB-D 투영, 문 상태·위치·ID·저장 |
-| [scripts/door_probe](scripts/door_probe/) | 조건별 수집·라벨 검수·학습·평가·순찰·재방문 시험 |
+| [src/mapping_slam](src/mapping_slam/) | LiDAR SLAM 설정과 Nav2 주행 launch |
+| [src/mapping_semantic](src/mapping_semantic/) | 검출기 연결, RGB-D 투영, 문 상태·위치·ID·통과 폭·저장 |
+| [scripts/door_probe](scripts/door_probe/) | 문 검출 평가, 순찰·재방문, 자율 탐색·문 닫힘 시험 |
 | [scripts/demo](scripts/demo/) | Gazebo·RViz 화면 녹화와 통합 영상 구성 |
 | [docs/data](docs/data/) · [docs/images](docs/images/) | 실험 요약 JSON과 검증 그림 |
 | [docs/adr](docs/adr/README.md) | 인터페이스와 설계 결정 기록 |
@@ -171,16 +231,14 @@ GUI와 통합 녹화는 별도 실행에 `--record`를 추가하며, Xephyr 등 
 
 - 다른 건물·문 재질·조명에서 사람 검수 라벨을 확보하고 독립 시험 세트로 평가하기
 - 실제 로봇의 RGB-D·CameraInfo·TF를 수집해 문 위치와 상태 정확도 측정하기
-- 한 화면의 여러 문 처리와 검출 누락·깊이 부족 상황의 안정성 개선하기
-- 사전 정의한 경로에서 자율 탐색으로 확장하고, 열린 폭을 이용한 통과 가능성 판단하기
-
-현재 개발 범위는 재방문 상태 갱신까지입니다. 위 항목은 후속 계획이며 완료된 기능이 아닙니다.
+- 문 후보가 보이는 방향에서 다시 관측하도록 경로를 고르고, 검출 누락·추가 ID·깊이 부족 줄이기
+- 다른 건물에서 유효 개구 폭과 통과 판단을 비교하고, 복귀 외 대체 경로가 있는 장면에서 재계획 검증하기
 
 ## 연구과제와의 경계
 
 기존 **Prometheus Mapping**의 LiDAR SLAM·ROS 센서 연결·RGB-D 투영 구조를 재사용했습니다.
 이번 Find Door에서는 문 전용 실험 환경, 검출 모델 비교·학습, 깊이 기반 상태 판단,
-문 위치·ID·마지막 확인 이력, 순찰·재방문 검증을 추가했습니다.
+문 위치·ID·마지막 확인 이력, SLAM/Nav2 자율 탐색·복귀, 문 닫힘 대응 검증을 추가했습니다.
 
 외부 `wf_gazebo`의 로봇 모델과 센서 설정은 읽기 전용 오버레이로 사용합니다.
 외부 모델·연구과제 비공개 자료·학습 가중치·대용량 원본은 이 저장소에서 배포하지 않습니다.
